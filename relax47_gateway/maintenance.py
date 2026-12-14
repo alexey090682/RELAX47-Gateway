@@ -81,12 +81,12 @@ def _valid_backup_slug(value: Any) -> str:
     return slug
 
 
-def _valid_filename(value: Any) -> str:
+def _valid_filename(value: Any, *, video: bool = False) -> str:
     filename = str(value or "").strip()
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", filename)
         or Path(filename).name != filename
-        or Path(filename).suffix.lower() not in ALLOWED_SUFFIXES
+        or Path(filename).suffix.lower() not in ({".mp4"} if video else ALLOWED_SUFFIXES)
     ):
         raise ValueError("filename must be a safe basename with an approved extension")
     return filename
@@ -98,7 +98,7 @@ def _public_upload(meta: dict[str, Any]) -> dict[str, Any]:
         for key in (
             "upload_id", "filename", "kind", "size_bytes", "received_bytes",
             "created_at", "updated_at", "state", "backup_slug", "share_path",
-            "target_path",
+            "target_path", "verified_sha256",
         )
         if meta.get(key) is not None
     }
@@ -238,9 +238,16 @@ class MaintenanceManager:
         return data
 
     def begin(self, arguments: dict[str, Any], reason: str) -> dict[str, Any]:
-        filename = _valid_filename(arguments.get("filename"))
         kind = str(arguments.get("kind") or "backup").strip().lower()
-        if kind not in {"backup", "share", "config"}:
+        video = kind == "share" and str(arguments.get("filename")).lower().endswith(".mp4")
+        filename = _valid_filename(arguments.get("filename"), video=video)
+        if video:
+            kind = "private_mp4"
+            if arguments.get("target_path") != f"relax47_private_media/uploads/{filename}":
+                raise ValueError("MP4 requires explicit private uploads target")
+            if not 16 <= int(arguments.get("size_bytes") or 0) <= 100 * 1024 * 1024:
+                raise ValueError("Private MP4 must be between 16 bytes and 100 MiB")
+        elif kind not in {"backup", "share", "config"}:
             raise ValueError("kind must be backup, share or config")
         if kind == "backup" and Path(filename).suffix.lower() != ".tar":
             raise ValueError("Home Assistant backup uploads must use a .tar archive")
@@ -250,7 +257,7 @@ class MaintenanceManager:
         sha256 = str(arguments.get("sha256") or "").strip().lower()
         if not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise ValueError("sha256 must contain exactly 64 lowercase hexadecimal characters")
-        config_target = None
+        config_target = arguments["target_path"] if video else None
         if kind == "config":
             config_target, _ = self._config_path(arguments.get("target_path"))
             if Path(config_target).suffix.lower() not in ALLOWED_SUFFIXES:
@@ -351,6 +358,45 @@ class MaintenanceManager:
             "supervisor_write_access_requested": True,
         }
 
+    def _store_private_mp4(self, part: Path, meta: dict[str, Any]) -> None:
+        name = _valid_filename(meta["filename"], video=True)
+        if meta["target_path"] != f"relax47_private_media/uploads/{name}":
+            raise ValueError("Invalid private video destination")
+        with part.open("rb") as src:
+            header = src.read(12)
+            if (header[4:8] != b"ftyp" or not 16 <= int.from_bytes(header[:4], "big") <= meta["size_bytes"]
+                    or header[8:12] not in {b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1"}):
+                raise ValueError("Expected an MP4 file type header")
+            src.seek(0)
+            flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+            fd = os.open(self.config_dir, flags)
+            try:
+                for folder in ("relax47_private_media", "uploads"):
+                    try:
+                        os.mkdir(folder, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    child = os.open(folder, flags, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                tmp = f".{uuid.uuid4().hex}.part"
+                out = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                try:
+                    with os.fdopen(out, "w+b") as dst:
+                        while block := src.read(1024 * 1024):
+                            dst.write(block)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                        dst.seek(0)
+                        if hashlib.file_digest(dst, "sha256").hexdigest() != meta["sha256"]:
+                            raise RuntimeError("Private MP4 readback mismatch")
+                    os.link(tmp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                finally:
+                    os.unlink(tmp, dir_fd=fd)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
     def finalize(self, arguments: dict[str, Any], reason: str) -> dict[str, Any]:
         upload_id = _valid_upload_id(arguments.get("upload_id"))
         with self.lock:
@@ -368,7 +414,11 @@ class MaintenanceManager:
             if digest.hexdigest() != meta["sha256"]:
                 raise RuntimeError("Uploaded SHA-256 does not match")
 
-            if meta["kind"] == "backup":
+            if meta["kind"] == "private_mp4":
+                self._store_private_mp4(part_path, meta)
+                meta["state"] = "stored_private_mp4"
+                meta["verified_sha256"] = meta["sha256"]
+            elif meta["kind"] == "backup":
                 response = self._upload_backup(part_path, meta["filename"])
                 meta["backup_slug"] = str(response.get("slug") or response.get("backup_slug"))
                 meta["state"] = "uploaded_to_supervisor"

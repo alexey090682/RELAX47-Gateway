@@ -1,3 +1,7 @@
+## 7.14.21
+
+- Закрытая загрузка MP4 до 100 МиБ через maintenance_upload_begin с kind=share и обязательным target_path=relax47_private_media/uploads/<filename>. Проверка заголовка и SHA-256, без перезаписи и воспроизведения.
+
 ## 7.14.18
 
 - Добавлен API личного кабинета сайта `/mcp/site-account` за существующим HTTPS-прокси.
